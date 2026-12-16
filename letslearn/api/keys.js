@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { route, send, readJson, bearer, httpError, rateLimit, query } from './_lib/http.js';
 import { getUser, adminRest } from './_lib/supabase.js';
 import { encryptKey, keyHint, fingerprint } from './_lib/crypto.js';
-import { PROVIDERS, PROVIDER_IDS, ADAPTERS, detectProvider, looksLikeKey, validModelId, pickDefaultModel } from './_lib/providers.js';
+import { PROVIDERS, PROVIDER_IDS, ADAPTERS, cleanBaseUrl, detectProvider, looksLikeKey, validModelId, pickDefaultModel } from './_lib/providers.js';
 import { MAX_KEYS, listKeys, getKey, patchKey, clearDefault, toPublic } from './_lib/keystore.js';
 
 const enc = encodeURIComponent;
@@ -67,38 +67,45 @@ export default route(['GET', 'POST', 'PATCH', 'DELETE'], async (req, res) => {
 
   const detected = detectProvider(apiKey);
   const provider = PROVIDER_IDS.includes(body.provider) ? body.provider : detected;
-  if (!provider) throw httpError(400, 'provider-unknown', { detail: 'Choose which provider this key is for (Gemini, OpenAI or Anthropic).' });
-  if (detected && detected !== provider) {
+  if (!provider) throw httpError(400, 'provider-unknown', { detail: 'Choose which provider this key is for.' });
+  if (detected && detected !== provider && provider !== 'custom') {
     throw httpError(400, 'provider-mismatch', { detail: `This looks like a ${PROVIDERS[detected].label} key, not ${PROVIDERS[provider].label}. Pick ${PROVIDERS[detected].label}.` });
   }
 
   const existing = await listKeys(user.id);
   if (existing.length >= MAX_KEYS) throw httpError(400, 'too-many-keys', { detail: `You can save up to ${MAX_KEYS} keys. Remove one first.` });
-  const fp = fingerprint(provider, apiKey);
+  const baseUrl = provider === 'custom' ? cleanBaseUrl(body.baseUrl) : null;
+  const fp = fingerprint(baseUrl ? `custom|${baseUrl}` : provider, apiKey);
   const dup = await adminRest(`user_ai_keys?select=id,label&user_id=eq.${enc(user.id)}&fingerprint=eq.${enc(fp)}`);
   if (dup && dup[0]) throw httpError(409, 'duplicate-key', { detail: `You already saved this key as "${dup[0].label}".` });
 
   // Listing models is free and proves the key works.
   let models = [];
   try {
-    models = await ADAPTERS[provider].listModels(apiKey, Date.now() + 15_000);
+    models = await ADAPTERS[provider].listModels(apiKey, Date.now() + 15_000, { base_url: baseUrl });
   } catch (e) {
-    if (e.code === 'key-invalid') throw httpError(400, 'key-invalid', { detail: `${PROVIDERS[provider].label} rejected this key. Copy it again from ${PROVIDERS[provider].keyUrl.replace('https://', '')}.` });
-    if (e.code !== 'quota') throw e; // a rate-limited key is still a real key
+    if (e.code === 'key-invalid') throw httpError(400, 'key-invalid', { detail: `${PROVIDERS[provider].label} rejected this key.` + (PROVIDERS[provider].keyUrl ? ` Copy it again from ${PROVIDERS[provider].keyUrl.replace('https://', '')}.` : ' Check the key and the address.') });
+    if (provider === 'custom' && e.code === 'bad-base-url') throw e;
+    // A rate-limited key is still a real key; a custom service may simply have no model list.
+    if (e.code !== 'quota' && provider !== 'custom') throw e;
   }
 
   let defaultModel = pickDefaultModel(provider, models);
-  if (body.defaultModel !== undefined && validModelId(body.defaultModel) && (!models.length || models.some((m) => m.id === body.defaultModel))) defaultModel = body.defaultModel;
+  if (provider === 'custom') {
+    // We cannot know which models a custom service offers, so the user must say which one to use.
+    if (!validModelId(body.defaultModel)) throw httpError(400, 'model-required', { detail: 'Type the model name this key should use, for example mistral-small-latest.' });
+    defaultModel = body.defaultModel;
+  } else if (body.defaultModel !== undefined && validModelId(body.defaultModel) && (!models.length || models.some((m) => m.id === body.defaultModel))) defaultModel = body.defaultModel;
 
   const sameProvider = existing.filter((r) => r.provider === provider).length;
-  const label = cleanLabel(body.label) || PROVIDERS[provider].label + (sameProvider ? ` ${sameProvider + 1}` : '');
+  const label = cleanLabel(body.label) || (baseUrl ? new URL(baseUrl).hostname : PROVIDERS[provider].label) + (sameProvider ? ` ${sameProvider + 1}` : '');
   const makeDefault = body.makeDefault === true || existing.length === 0;
   if (makeDefault && existing.length) await clearDefault(user.id);
 
   const id = randomUUID();
   const now = new Date().toISOString();
   const row = {
-    id, user_id: user.id, provider, label, ...encryptKey(apiKey, user.id, id), key_hint: keyHint(apiKey), fingerprint: fp,
+    id, user_id: user.id, provider, base_url: baseUrl, label, ...encryptKey(apiKey, user.id, id), key_hint: keyHint(apiKey), fingerprint: fp,
     default_model: defaultModel, is_default: makeDefault, created_at: now, updated_at: now,
   };
   try {

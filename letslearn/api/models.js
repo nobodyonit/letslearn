@@ -15,7 +15,14 @@ export default route(['GET'], async (req, res) => {
   const ck = `${user.id}:${row.id}`;
   let hit = cache.get(ck);
   if (!hit || Date.now() - hit.at > TTL || query(req, 'refresh') === '1') {
-    const models = await ADAPTERS[row.provider].listModels(secretOf(row, user.id), Date.now() + 15_000);
+    let models;
+    try {
+      models = await ADAPTERS[row.provider].listModels(secretOf(row, user.id), Date.now() + 15_000, row);
+    } catch (e) {
+      // Some OpenAI-compatible services have no model list: the typed model name still works.
+      if (row.provider === 'custom' && e.code !== 'key-invalid') models = [];
+      else throw e;
+    }
     hit = { at: Date.now(), models };
     cache.set(ck, hit);
     if (cache.size > 2000) cache.delete(cache.keys().next().value);

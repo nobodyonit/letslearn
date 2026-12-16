@@ -3,11 +3,15 @@
 //   chat(apiKey, model, req, deadline)      -> { text, finish }
 // and every failure is turned into the same small set of error codes, so the
 // rest of the app never has to know which provider it is talking to.
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { httpError } from './http.js';
 
 export const PROVIDERS = {
   gemini: { label: 'Google Gemini', keyUrl: 'https://aistudio.google.com/apikey', hintPrefix: 'AIza… or AQ.…', fallbackModel: 'gemini-2.5-flash' },
   openai: { label: 'OpenAI', keyUrl: 'https://platform.openai.com/api-keys', hintPrefix: 'sk-…', fallbackModel: 'gpt-4o-mini' },
+  groq: { label: 'Groq', keyUrl: 'https://console.groq.com/keys', hintPrefix: 'gsk_…', fallbackModel: 'llama-3.3-70b-versatile' },
+  custom: { label: 'Other (OpenAI-compatible)', keyUrl: '', hintPrefix: 'any key', fallbackModel: '' },
   anthropic: { label: 'Anthropic Claude', keyUrl: 'https://console.anthropic.com/settings/keys', hintPrefix: 'sk-ant-…', fallbackModel: 'claude-haiku-4-5' },
 };
 export const PROVIDER_IDS = Object.keys(PROVIDERS);
@@ -17,6 +21,7 @@ export const RETRYABLE = new Set(['key-invalid', 'quota', 'no-credit', 'model-no
 
 export function detectProvider(key) {
   const k = String(key || '').trim();
+  if (/^gsk_/.test(k)) return 'groq';
   if (/^sk-ant-/.test(k)) return 'anthropic';
   if (/^sk-/.test(k)) return 'openai';
   if (/^(AIza|AQ\.)/.test(k)) return 'gemini';
@@ -38,7 +43,7 @@ async function call(provider, url, init, deadline) {
   const remaining = deadline - Date.now();
   if (remaining < 2500) throw httpError(504, 'provider-timeout', { detail: `${name(provider)} took too long to answer. Try a shorter question.` });
   try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(remaining) });
+    return await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(remaining) });
   } catch (e) {
     if (e.name === 'TimeoutError' || e.name === 'AbortError') throw httpError(504, 'provider-timeout', { detail: `${name(provider)} took too long to answer. Try a shorter question.` });
     throw httpError(502, 'provider-unreachable', { detail: `Could not reach ${name(provider)}. Try again.` });
@@ -129,15 +134,15 @@ const GEMINI_SCHEMA = {
 };
 
 /* ------------------------------------------------------------------ OpenAI */
-const O = 'https://api.openai.com/v1';
-const openai = {
+function makeOpenAICompat(prov, O, modelFilter) {
+return {
   async listModels(apiKey, deadline) {
-    const r = await call('openai', `${O}/models`, { headers: { Authorization: `Bearer ${apiKey}` } }, deadline);
-    if (!r.ok) throw mapError('openai', r.status, await errorInfo(r), 'key check');
+    const r = await call(prov, `${O}/models`, { headers: { Authorization: `Bearer ${apiKey}` } }, deadline);
+    if (!r.ok) throw mapError(prov, r.status, await errorInfo(r), 'key check');
     const j = await r.json().catch(() => ({}));
     return (j.data || [])
       .map((m) => ({ id: String(m.id || ''), label: '' }))
-      .filter((m) => /^(gpt-|o\d|chatgpt-)/.test(m.id) && !/audio|realtime|transcribe|tts|image|search|embedding|instruct|moderation|codex|computer|deep-research|dall-e|whisper|-pro\b/i.test(m.id));
+      .filter(modelFilter);
   },
   async chat(apiKey, model, req, deadline) {
     const body = {
@@ -150,24 +155,86 @@ const openai = {
     if (/^(gpt-[5-9]|o\d)/.test(model)) { body.reasoning_effort = 'low'; body.max_completion_tokens = 16000; }
     // Older/newer models disagree on a couple of parameters; adapt once and retry.
     for (let attempt = 0; attempt < 4; attempt++) {
-      const r = await call('openai', `${O}/chat/completions`, {
+      const r = await call(prov, `${O}/chat/completions`, {
         method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       }, deadline);
       if (r.ok) {
         const data = await r.json();
         const ch = data.choices && data.choices[0];
-        if (!ch) throw httpError(502, 'provider-error', { detail: 'OpenAI returned no answer.' });
+        if (!ch) throw httpError(502, 'provider-error', { detail: `${name(prov)} returned no answer.` });
         const text = typeof ch.message?.content === 'string' ? ch.message.content : '';
-        if (!text && ch.message?.refusal) throw httpError(422, 'blocked', { detail: 'OpenAI declined to answer this.' });
+        if (!text && ch.message?.refusal) throw httpError(422, 'blocked', { detail: `${name(prov)} declined to answer this.` });
         return { text, finish: ch.finish_reason === 'length' ? 'length' : ch.finish_reason === 'content_filter' ? 'blocked' : 'stop' };
       }
       const info = await errorInfo(r);
       if (r.status === 400 && /response_format/i.test(info.text) && body.response_format) { delete body.response_format; continue; }
       if (r.status === 400 && /reasoning_effort/i.test(info.text) && body.reasoning_effort) { delete body.reasoning_effort; continue; }
       if (r.status === 400 && /max_completion_tokens/i.test(info.text) && body.max_completion_tokens) { body.max_tokens = Math.min(body.max_completion_tokens, 6000); delete body.max_completion_tokens; continue; }
-      throw mapError('openai', r.status, info);
+      throw mapError(prov, r.status, info);
     }
-    throw httpError(400, 'provider-rejected', { detail: 'OpenAI rejected the request for this model.' });
+    throw httpError(400, 'provider-rejected', { detail: `${name(prov)} rejected the request for this model.` });
+  },
+};
+}
+const openai = makeOpenAICompat('openai', 'https://api.openai.com/v1', (m) => /^(gpt-|o\d|chatgpt-)/.test(m.id) && !/audio|realtime|transcribe|tts|image|search|embedding|instruct|moderation|codex|computer|deep-research|dall-e|whisper|-pro\b/i.test(m.id));
+const groq = makeOpenAICompat('groq', 'https://api.groq.com/openai/v1', (m) => m.id && !/whisper|tts|guard|distil-whisper|embed|orpheus|playai|safeguard|compound/i.test(m.id));
+
+
+/* -------------------------------------------------- custom (OpenAI-compatible) */
+// The user types the base URL, so it must never be allowed to reach our own network.
+function privateIp(ip) {
+  const v = isIP(ip);
+  if (v === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) || a >= 224;
+  }
+  if (v === 6) {
+    const x = ip.toLowerCase();
+    if (x === '::' || x === '::1') return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(x);
+    if (mapped) return privateIp(mapped[1]);
+    return /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || /^ff/.test(x);
+  }
+  return true;
+}
+
+// Returns the cleaned base URL (https only, no path tricks) or throws a friendly 400.
+export function cleanBaseUrl(raw) {
+  const bad = (detail) => httpError(400, 'bad-base-url', { detail });
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch { throw bad('Enter the full address, like https://api.mistral.ai/v1'); }
+  if (u.protocol !== 'https:') throw bad('The address must start with https://');
+  if (u.username || u.password) throw bad('Do not put a username or password in the address.');
+  if (u.port && u.port !== '443') throw bad('Only the normal https port is allowed.');
+  const host = u.hostname.toLowerCase();
+  if (!host.includes('.') || host === 'localhost' || /\.(local|localhost|internal|lan|home|corp)$/.test(host) || isIP(host.replace(/^\[|\]$/g, ''))) {
+    throw bad('Use the provider’s public web address (not localhost or an IP address).');
+  }
+  let path = u.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/, '');
+  if (!/^[A-Za-z0-9\/._~-]*$/.test(path)) throw bad('That address has characters that are not allowed.');
+  return `https://${host}${path}`;
+}
+
+// Tests swap the resolver so no real network is needed.
+export const _net = { lookup };
+
+async function assertPublicHost(base) {
+  const host = new URL(base).hostname;
+  let addrs;
+  try { addrs = await _net.lookup(host, { all: true }); } catch { throw httpError(400, 'bad-base-url', { detail: 'Could not find that address. Check the spelling.' }); }
+  if (!addrs.length || addrs.some((a) => privateIp(a.address))) throw httpError(400, 'bad-base-url', { detail: 'That address points to a private network, so it is not allowed.' });
+}
+
+const customAdapter = {
+  async listModels(apiKey, deadline, row) {
+    const base = cleanBaseUrl(row && row.base_url);
+    await assertPublicHost(base);
+    return makeOpenAICompat('custom', base, (m) => m.id && !/embed|whisper|tts|moderation|rerank|dall-e|image/i.test(m.id)).listModels(apiKey, deadline);
+  },
+  async chat(apiKey, model, req, deadline, row) {
+    const base = cleanBaseUrl(row && row.base_url);
+    await assertPublicHost(base);
+    return makeOpenAICompat('custom', base, () => true).chat(apiKey, model, req, deadline);
   },
 };
 
@@ -192,7 +259,7 @@ const anthropic = {
   },
 };
 
-export const ADAPTERS = { gemini, openai, anthropic };
+export const ADAPTERS = { gemini, openai, groq, custom: customAdapter, anthropic };
 
 /* ------------------------------------------------- default model choice */
 const ver = (id) => { const m = /(\d+(?:\.\d+)?)/.exec(id); return m ? parseFloat(m[1]) : 0; };
@@ -213,6 +280,10 @@ export function pickDefaultModel(provider, models) {
     pick = list.find((m) => m.id === 'gpt-4.1-mini') || list.find((m) => m.id === 'gpt-4o-mini')
       || newest(list.filter((m) => /^gpt-[\d.]+-mini$/.test(m.id)))
       || newest(list.filter((m) => /^gpt-[\d.]+$/.test(m.id)));
+  } else if (provider === 'custom') {
+    pick = list[0];
+  } else if (provider === 'groq') {
+    pick = list.find((m) => m.id === 'llama-3.3-70b-versatile') || list.find((m) => m.id === 'llama-3.1-8b-instant') || list.find((m) => /llama/.test(m.id));
   } else {
     // Anthropic lists newest first.
     pick = list.find((m) => /haiku/.test(m.id)) || list.find((m) => /sonnet/.test(m.id));

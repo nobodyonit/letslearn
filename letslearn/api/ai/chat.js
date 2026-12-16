@@ -94,7 +94,7 @@ export default route(['POST'], async (req, res) => {
   const fallbackFrom = [];
   let lastErr = null;
   for (const k of order) {
-    const label = PROVIDERS[k.provider]?.label || k.provider;
+    const label = k.provider === 'custom' ? k.label : PROVIDERS[k.provider]?.label || k.provider;
     const models = k === first && wantedModel ? [wantedModel] : [];
     const keyDefault = k.default_model || pickDefaultModel(k.provider, []);
     if (!models.includes(keyDefault)) models.push(keyDefault);
@@ -102,7 +102,7 @@ export default route(['POST'], async (req, res) => {
       if (deadline - Date.now() < 4000) break;
       try {
         const secret = secretOf(k, user.id);
-        const out = await ADAPTERS[k.provider].chat(secret, model, request, deadline);
+        const out = await ADAPTERS[k.provider].chat(secret, model, request, deadline, k);
         const answer = shapeAnswer(out.text, out.finish, chunks, label);
         await patchKey(user.id, k.id, { last_used_at: new Date().toISOString(), last_error: null }).catch(() => {});
         return send(res, 200, { ...answer, provider: k.provider, model, keyId: k.id, keyLabel: k.label, fallbackFrom });

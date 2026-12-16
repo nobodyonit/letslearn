@@ -63,6 +63,7 @@ create table if not exists public.user_ai_keys (
   id            uuid        primary key default gen_random_uuid(),
   user_id       uuid        not null references auth.users (id) on delete cascade,
   provider      text        not null,
+  base_url      text,
   label         text        not null,
   ciphertext    text        not null,
   iv            text        not null,
@@ -75,11 +76,19 @@ create table if not exists public.user_ai_keys (
   last_error    text,
   created_at    timestamptz not null default now(),
   updated_at    timestamptz not null default now(),
-  constraint user_ai_keys_provider_chk check (provider in ('gemini','openai','anthropic')),
+  constraint user_ai_keys_provider_chk check (provider in ('gemini','openai','groq','custom','anthropic')),
+  constraint user_ai_keys_url_chk      check (base_url is null or char_length(base_url) <= 300),
   constraint user_ai_keys_label_chk    check (char_length(label) between 1 and 60),
   constraint user_ai_keys_model_chk    check (default_model is null or char_length(default_model) <= 120),
   constraint user_ai_keys_fp_unique    unique (user_id, fingerprint)
 );
+
+-- Upgrade for projects created before Groq / custom keys were supported.
+alter table public.user_ai_keys add column if not exists base_url text;
+alter table public.user_ai_keys drop constraint if exists user_ai_keys_provider_chk;
+alter table public.user_ai_keys add constraint user_ai_keys_provider_chk check (provider in ('gemini','openai','groq','custom','anthropic'));
+alter table public.user_ai_keys drop constraint if exists user_ai_keys_url_chk;
+alter table public.user_ai_keys add constraint user_ai_keys_url_chk check (base_url is null or char_length(base_url) <= 300);
 
 create index if not exists user_ai_keys_user_idx on public.user_ai_keys (user_id, created_at);
 -- At most one default key per user.

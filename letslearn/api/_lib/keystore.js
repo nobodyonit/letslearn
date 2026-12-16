@@ -5,12 +5,12 @@ import { httpError } from './http.js';
 import { decryptKey } from './crypto.js';
 
 export const MAX_KEYS = 12;
-const PUBLIC_COLS = 'id,provider,label,key_hint,default_model,is_default,created_at,updated_at,last_used_at,last_error';
+const PUBLIC_COLS = 'id,provider,base_url,label,key_hint,default_model,is_default,created_at,updated_at,last_used_at,last_error';
 const enc = encodeURIComponent;
 
 export function toPublic(r) {
   return {
-    id: r.id, provider: r.provider, label: r.label, hint: r.key_hint, defaultModel: r.default_model,
+    id: r.id, provider: r.provider, baseUrl: r.base_url || null, label: r.label, hint: r.key_hint, defaultModel: r.default_model,
     isDefault: !!r.is_default, createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at || null, lastError: r.last_error || null,
   };
 }
