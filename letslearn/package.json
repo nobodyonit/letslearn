@@ -1,0 +1,19 @@
+{
+  "name": "letslearn",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LetsLearn — study workspace with accounts, saved chats and your own AI keys (Gemini, OpenAI, Anthropic).",
+  "engines": { "node": "22.x" },
+  "scripts": {
+    "build:app": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "esbuild": "^0.25.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tailwindcss": "^3.4.17"
+  }
+}
